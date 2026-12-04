@@ -12,7 +12,9 @@ from immo_buzz.db import count_listings, list_unsold_listings, make_engine
 from immo_buzz.db.models import PropertyType
 from immo_buzz.engine import evaluate
 from immo_buzz.pipeline import Pipeline, build_listing_create, collect_raw_listings
+from immo_buzz.scraper.areas import SearchArea
 from immo_buzz.scraper.base import RawListing
+from immo_buzz.scraper.geocoding import GeoPoint
 
 
 class StubSource:
@@ -184,6 +186,25 @@ def test_pipeline_deduplicates_across_pages(tmp_path: Path) -> None:
 
     result = Pipeline(source, settings).run(dry_run=True)
     assert result.fetched == 2
+
+
+def test_pipeline_drops_listings_outside_the_search_area(tmp_path: Path) -> None:
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'area.db'}")
+    inside = raw_parking("inside").model_copy(
+        update={"latitude": 50.632, "longitude": 3.06}
+    )
+    outside = raw_parking("outside").model_copy(
+        update={"latitude": 48.8566, "longitude": 2.3522}
+    )
+    unknown = raw_parking("unknown")
+    area = SearchArea(center=GeoPoint(50.6310, 3.0468), radius_km=5.0)
+
+    result = Pipeline(
+        StubSource(pages=[[inside, outside, unknown]]), settings, area=area
+    ).run(dry_run=True)
+
+    assert result.fetched == 2
+    assert result.kept == 2
 
 
 def test_build_listing_create_projects_evaluation() -> None:

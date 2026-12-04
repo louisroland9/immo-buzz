@@ -9,7 +9,6 @@ import pytest
 
 from immo_buzz.scraper.geocoding import (
     COMMUNES_URL,
-    SUGGEST_URL,
     GeoPoint,
     GeoResolver,
     haversine_km,
@@ -32,22 +31,14 @@ class StubResponse:
 
 
 class RouteClient:
-    """Client returning a canned payload depending on the requested URL."""
+    """Client returning canned communes for the ``geo.api.gouv.fr`` endpoint."""
 
-    def __init__(
-        self,
-        *,
-        suggest: list[dict[str, Any]] | None = None,
-        communes: list[dict[str, Any]] | None = None,
-    ) -> None:
-        self._suggest = suggest or []
+    def __init__(self, *, communes: list[dict[str, Any]] | None = None) -> None:
         self._communes = communes or []
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def get(self, url: str, params: dict[str, Any] | None = None) -> StubResponse:
         self.calls.append((url, params or {}))
-        if url == SUGGEST_URL:
-            return StubResponse(self._suggest)
         if url == COMMUNES_URL:
             return StubResponse(self._communes)
         raise AssertionError(f"unexpected url {url}")
@@ -67,64 +58,80 @@ def test_haversine_km_matches_a_known_distance() -> None:
     assert haversine_km(LILLE, LILLE) == pytest.approx(0.0)
 
 
-def test_resolve_city_uses_the_bounding_box_center() -> None:
+def _record(name: str, insee: str, lon: float, lat: float) -> dict[str, Any]:
+    return {
+        "nom": name,
+        "code": insee,
+        "centre": {"type": "Point", "coordinates": [lon, lat]},
+        "codesPostaux": ["59000"],
+    }
+
+
+def test_resolve_city_queries_geo_api_by_name() -> None:
     client = RouteClient(
-        suggest=[
-            {"type": "department", "name": "Nord"},
-            {
-                "type": "city",
-                "name": "Lille",
-                "insee_code": "59350",
-                "boundingBox": {
-                    "west": 2.967967672557516,
-                    "south": 50.600826411633264,
-                    "east": 3.125724951852052,
-                    "north": 50.661259572323715,
-                },
-                "zoneIds": ["-58404"],
-            },
-        ]
-    )
-    resolver = make_resolver(client)
-
-    center = resolver.resolve_city("Lille")
-
-    assert center.latitude == pytest.approx(50.6310, abs=0.01)
-    assert center.longitude == pytest.approx(3.0468, abs=0.01)
-    assert client.calls[0][0] == SUGGEST_URL
-    assert client.calls[0][1] == {"q": "Lille"}
-
-
-def test_resolve_city_skips_entries_without_bounding_box() -> None:
-    client = RouteClient(
-        suggest=[
-            {"type": "city", "name": "Broken", "zoneIds": ["-1"]},
-            {
-                "type": "city",
-                "name": "Lille",
-                "boundingBox": {"west": 3.0, "south": 50.6, "east": 3.1, "north": 50.7},
-            },
+        communes=[
+            _record("Lille", "59350", 3.0468, 50.6311),
+            _record("Lillers", "62516", 2.4824, 50.5622),
         ]
     )
 
     center = make_resolver(client).resolve_city("Lille")
 
-    assert center.latitude == pytest.approx(50.65)
-    assert center.longitude == pytest.approx(3.05)
+    assert center.latitude == pytest.approx(50.6311)
+    assert center.longitude == pytest.approx(3.0468)
+    url, params = client.calls[0]
+    assert url == COMMUNES_URL
+    assert params["nom"] == "Lille"
+    assert params["boost"] == "population"
+
+
+def test_resolve_city_prefers_the_exact_name_over_population_order() -> None:
+    client = RouteClient(
+        communes=[
+            _record("Villeneuve-d'Ascq", "59009", 3.14, 50.62),
+            _record("Villeneuve", "04242", 5.86, 43.89),
+        ]
+    )
+
+    center = make_resolver(client).resolve_city("villeneuve")
+
+    assert center.longitude == pytest.approx(5.86)
+
+
+def test_resolve_city_matches_ignoring_accents_and_hyphens() -> None:
+    client = RouteClient(
+        communes=[
+            _record("Marcq-en-Barœul", "59378", 3.09, 50.67),
+            _record("Saint-André-lez-Lille", "59527", 3.04, 50.66),
+        ]
+    )
+
+    center = make_resolver(client).resolve_city("saint andre lez lille")
+
+    assert center.longitude == pytest.approx(3.04)
+
+
+def test_resolve_city_falls_back_to_the_first_candidate() -> None:
+    client = RouteClient(communes=[_record("Lille", "59350", 3.0468, 50.6311)])
+
+    center = make_resolver(client).resolve_city("Lil")
+
+    assert center.longitude == pytest.approx(3.0468)
 
 
 def test_resolve_city_raises_when_not_found() -> None:
-    client = RouteClient(suggest=[{"type": "department", "name": "Nord"}])
+    client = RouteClient(communes=[{"nom": "SansCentre", "code": "00000"}])
 
     with pytest.raises(ValueError):
         make_resolver(client).resolve_city("inconnue")
 
 
 def test_resolve_city_raises_on_empty_name() -> None:
-    client = RouteClient(suggest=[])
+    client = RouteClient(communes=[])
 
     with pytest.raises(ValueError):
         make_resolver(client).resolve_city("   ")
+    assert client.calls == []
 
 
 def test_communes_in_radius_maps_the_center_point() -> None:
@@ -134,6 +141,7 @@ def test_communes_in_radius_maps_the_center_point() -> None:
                 "nom": "Lille",
                 "code": "59350",
                 "centre": {"type": "Point", "coordinates": [3.0468, 50.6310]},
+                "codesPostaux": ["59000", "59160"],
             },
             {"nom": "SansCentre", "code": "00000"},
         ]
@@ -143,6 +151,7 @@ def test_communes_in_radius_maps_the_center_point() -> None:
 
     assert [commune.name for commune in communes] == ["Lille"]
     assert communes[0].insee_code == "59350"
+    assert communes[0].postal_codes == ("59000", "59160")
     assert communes[0].center.latitude == pytest.approx(50.6310)
     assert communes[0].center.longitude == pytest.approx(3.0468)
     url, params = client.calls[0]

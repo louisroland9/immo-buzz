@@ -18,7 +18,7 @@ from immo_buzz.db import (
     upsert_listing,
 )
 from immo_buzz.engine import Evaluation, evaluate
-from immo_buzz.scraper.areas import SearchArea, resolve_zone_ids
+from immo_buzz.scraper.areas import SearchArea, resolve_search_area
 from immo_buzz.scraper.base import (
     ListingAvailabilityChecker,
     ListingSource,
@@ -63,12 +63,18 @@ class Pipeline:
         self,
         source: ListingSource,
         settings: Settings | None = None,
+        *,
+        area: SearchArea | None = None,
     ) -> None:
         self.source = source
         self.settings = settings or load_settings()
+        self.area = area
 
     def _iter_raw_listings(self, max_pages: int) -> list[RawListing]:
-        return collect_raw_listings(self.source, max_pages, self.settings.page_size)
+        listings = collect_raw_listings(self.source, max_pages, self.settings.page_size)
+        if self.area is None:
+            return listings
+        return [raw for raw in listings if self.area.contains_listing(raw)]
 
     def _mark_sold_listings(self, session: Session) -> int:
         """Mark known listings whose source URL no longer exists as sold."""
@@ -187,36 +193,21 @@ def format_result(result: PipelineResult, min_yield_pct: float) -> str:
     return "\n".join(lines)
 
 
-def build_bienici_source(
+def resolve_area(
     settings: Settings,
     city: str | None = None,
     radius_km: float | None = None,
-) -> BieniciSource:
-    """Create the Bien'ici source for a city and a search radius.
-
-    The city is geocoded through Bien'ici's suggest endpoint, the communes
-    inside the radius are resolved to their Bien'ici zone ids, and the source
-    filters out the listings sitting outside the radius.
-    """
+) -> SearchArea:
+    """Geocode the search city and list the communes inside the radius."""
     city_name = city or settings.city
     radius = radius_km if radius_km is not None else settings.radius_km
-
     resolver = GeoResolver(request_delay_s=settings.request_delay_s)
     try:
-        center = resolver.resolve_city(city_name)
-        area = SearchArea(center=center, radius_km=radius, label=city_name)
-        zone_ids = resolve_zone_ids(area, resolver)
+        return resolve_search_area(city_name, radius, resolver)
     finally:
         resolver.close()
 
-    logger.info(
-        "resolved %s (%s km) to %s Bien'ici zones",
-        city_name,
-        radius,
-        len(zone_ids),
-    )
-    return BieniciSource(
-        zone_ids,
-        request_delay_s=settings.request_delay_s,
-        area=area,
-    )
+
+def build_bienici_source(settings: Settings, area: SearchArea) -> BieniciSource:
+    """Create the Bien'ici source covering ``area``."""
+    return BieniciSource.from_area(area, request_delay_s=settings.request_delay_s)

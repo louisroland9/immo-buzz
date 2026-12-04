@@ -13,10 +13,12 @@ from immo_buzz.scraper.areas import SearchArea
 from immo_buzz.scraper.bienici import (
     AD_API_URL,
     API_URL,
+    SUGGEST_URL,
     BieniciSource,
     _parse_position,
+    resolve_zone_ids,
 )
-from immo_buzz.scraper.geocoding import GeoPoint
+from immo_buzz.scraper.geocoding import Commune, GeoPoint
 
 
 class StubResponse:
@@ -282,50 +284,106 @@ def test_fetch_maps_the_blurred_coordinates(bienici_payload: dict[str, Any]) -> 
     assert flat.longitude == pytest.approx(3.06)
 
 
-def test_area_filter_drops_listings_outside_the_radius(
+LILLE = GeoPoint(latitude=50.6310, longitude=3.0468)
+
+
+def _commune(name: str, insee: str) -> Commune:
+    return Commune(name=name, insee_code=insee, center=LILLE)
+
+
+def _suggest_from(
+    suggestions: dict[str, list[dict[str, Any]]], queries: list[str]
+) -> Any:
+    def suggest_fn(query: str) -> list[dict[str, Any]]:
+        queries.append(query)
+        return suggestions.get(query, [])
+
+    return suggest_fn
+
+
+def test_resolve_zone_ids_matches_on_insee_code() -> None:
+    queries: list[str] = []
+    suggest_fn = _suggest_from(
+        {
+            "Lille": [{"type": "city", "insee_code": "59350", "zoneIds": ["-58404"]}],
+            "Roubaix": [{"type": "city", "insee_code": "59512", "zoneIds": ["-59043"]}],
+        },
+        queries,
+    )
+
+    zone_ids = resolve_zone_ids(
+        [_commune("Lille", "59350"), _commune("Roubaix", "59512")], suggest_fn
+    )
+
+    assert zone_ids == ["-58404", "-59043"]
+    assert queries == ["Lille", "Roubaix"]
+
+
+def test_resolve_zone_ids_deduplicates_shared_zones() -> None:
+    shared: list[dict[str, Any]] = [
+        {"type": "city", "insee_code": "59350", "zoneIds": ["-58404"]}
+    ]
+    suggest_fn = _suggest_from({"Lille": shared, "Hellemmes": shared}, [])
+
+    zone_ids = resolve_zone_ids(
+        [_commune("Lille", "59350"), _commune("Hellemmes", "59350")], suggest_fn
+    )
+
+    assert zone_ids == ["-58404"]
+
+
+def test_resolve_zone_ids_prefers_the_insee_match_over_the_fallback() -> None:
+    suggest_fn = _suggest_from(
+        {
+            "Sainte-Colombe": [
+                {"type": "city", "insee_code": "00000", "zoneIds": ["-1"]},
+                {"type": "city", "insee_code": "59512", "zoneIds": ["-2"]},
+            ]
+        },
+        [],
+    )
+
+    zone_ids = resolve_zone_ids([_commune("Sainte-Colombe", "59512")], suggest_fn)
+
+    assert zone_ids == ["-2"]
+
+
+def test_resolve_zone_ids_raises_without_communes() -> None:
+    with pytest.raises(ValueError):
+        resolve_zone_ids([], _suggest_from({}, []))
+
+
+def test_resolve_zone_ids_raises_when_no_zone_resolves() -> None:
+    suggest_fn = _suggest_from({"Lille": [{"type": "department", "name": "Nord"}]}, [])
+
+    with pytest.raises(ValueError):
+        resolve_zone_ids([_commune("Lille", "59350")], suggest_fn)
+
+
+class SuggestThenSearchClient(StubClient):
+    """Client answering the suggest endpoint, then the search endpoint."""
+
+    def get(self, url: str, params: dict[str, Any] | None = None) -> StubResponse:
+        if url == SUGGEST_URL:
+            return StubResponse(
+                [{"type": "city", "insee_code": "59350", "zoneIds": ["-58404"]}]  # type: ignore[arg-type]
+            )
+        return super().get(url, params)
+
+
+def test_from_area_resolves_zones_and_reuses_the_client(
     bienici_payload: dict[str, Any],
 ) -> None:
-    # The fixture flat sits around (50.632, 3.06); a 1 km radius centered on
-    # Lille keeps it, while a radius centered on Paris drops it.
-    client = StubClient(bienici_payload)
-    lille = GeoPoint(latitude=50.6330, longitude=3.0580)
-    paris = GeoPoint(latitude=48.8566, longitude=2.3522)
-
-    near_source = BieniciSource(
-        ["-58404"],
-        client=client,  # type: ignore[arg-type]
-        request_delay_s=0.0,
-        area=SearchArea(center=lille, radius_km=1.0),
-    )
-    far_source = BieniciSource(
-        ["-58404"],
-        client=client,  # type: ignore[arg-type]
-        request_delay_s=0.0,
-        area=SearchArea(center=paris, radius_km=1.0),
+    client = SuggestThenSearchClient(bienici_payload)
+    area = SearchArea(
+        center=LILLE,
+        radius_km=5.0,
+        label="Lille",
+        communes=(_commune("Lille", "59350"),),
     )
 
-    assert len(near_source.fetch(page=0, page_size=100)) == 3
-    # The flat is dropped (outside the radius); the two listings without
-    # coordinates are kept because their location is unknown.
-    outside = far_source.fetch(page=0, page_size=100)
-    assert {listing.source_id for listing in outside} == {"abc-9001", "xyz-42"}
+    source = BieniciSource.from_area(area, client=client, request_delay_s=0.0)  # type: ignore[arg-type]
+    source.fetch(page=0, page_size=100)
 
-
-def test_area_filter_keeps_listings_without_coordinates(
-    bienici_payload: dict[str, Any],
-) -> None:
-    # Only the flat carries a blurInfo position: the others have no coordinate
-    # and must be kept, as their location is unknown.
-    client = StubClient(bienici_payload)
-    source = BieniciSource(
-        ["-58404"],
-        client=client,  # type: ignore[arg-type]
-        request_delay_s=0.0,
-        area=SearchArea(
-            center=GeoPoint(latitude=48.8566, longitude=2.3522), radius_km=1.0
-        ),
-    )
-
-    kept = source.fetch(page=0, page_size=100)
-
-    assert {listing.source_id for listing in kept} == {"abc-9001", "xyz-42"}
+    filters = json.loads(client.calls[-1][1]["filters"])
+    assert filters["zoneIdsByTypes"]["zoneIds"] == ["-58404"]

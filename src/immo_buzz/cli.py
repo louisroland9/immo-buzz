@@ -7,7 +7,12 @@ import logging
 from dataclasses import replace
 
 from immo_buzz.config import Settings, load_settings
-from immo_buzz.pipeline import Pipeline, build_bienici_source, format_result
+from immo_buzz.pipeline import (
+    Pipeline,
+    build_bienici_source,
+    format_result,
+    resolve_area,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -81,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.radius is not None:
         settings = replace(settings, radius_km=args.radius)
 
-    source = build_bienici_source(settings)
-    pipeline = Pipeline(source, settings)
+    area = resolve_area(settings)
+    source = build_bienici_source(settings, area)
+    pipeline = Pipeline(source, settings, area=area)
     try:
         result = pipeline.run(max_pages=settings.max_pages, dry_run=args.dry_run)
     finally:
@@ -97,8 +103,9 @@ def main(argv: list[str] | None = None) -> int:
 def main_with_settings(settings: Settings, argv: list[str] | None = None) -> int:
     """Run the pipeline with pre-built settings."""
     args = build_parser().parse_args(argv)
-    source = build_bienici_source(settings)
-    pipeline = Pipeline(source, settings)
+    area = resolve_area(settings)
+    source = build_bienici_source(settings, area)
+    pipeline = Pipeline(source, settings, area=area)
     try:
         result = pipeline.run(max_pages=settings.max_pages, dry_run=args.dry_run)
     finally:
