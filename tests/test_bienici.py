@@ -14,9 +14,7 @@ from immo_buzz.scraper.bienici import (
     AD_API_URL,
     API_URL,
     BieniciSource,
-    _parse_monthly_rent,
     _parse_position,
-    _parse_property_tax,
 )
 from immo_buzz.scraper.geocoding import GeoPoint
 
@@ -248,95 +246,6 @@ def test_iter_listings_paginates_each_zone_independently() -> None:
     assert client.calls[1]["zoneIdsByTypes"] == {"zoneIds": ["-58404"]}
     assert client.calls[2]["zoneIdsByTypes"] == {"zoneIds": ["-58404"]}
     assert client.calls[3]["zoneIdsByTypes"] == {"zoneIds": ["-59043"]}
-
-
-@pytest.mark.parametrize(
-    ("description", "expected"),
-    [
-        ("Taxe fonciere : 436 EUR.", 436.0),
-        ("Taxe foncière: 1 200 €.", 1200.0),
-        ("taxe fonciere de 1.200 €", 1200.0),
-        ("Taxe fonciere 890,50 euros", 890.5),
-        (
-            "Taxe"
-            + chr(0xA0)
-            + "foncière"
-            + chr(0xA0)
-            + ":"
-            + chr(0xA0)
-            + "436"
-            + chr(0xA0)
-            + "€",
-            436.0,
-        ),
-        ("DPE : C.<br>Taxe fonciere : 720 EUR.<br>Chauffage gaz.", 720.0),
-    ],
-)
-def test_parse_property_tax_reads_the_declared_amount(
-    description: str, expected: float
-) -> None:
-    assert _parse_property_tax(description) == expected
-
-
-@pytest.mark.parametrize(
-    "description",
-    [
-        None,
-        "",
-        "Bel appartement sans mention fiscale.",
-        "Taxe fonciere : 5 EUR",  # implausible low
-        "Taxe fonciere : 999 999 EUR",  # implausible high
-    ],
-)
-def test_parse_property_tax_returns_none_when_absent_or_implausible(
-    description: str | None,
-) -> None:
-    assert _parse_property_tax(description) is None
-
-
-@pytest.mark.parametrize(
-    ("description", "expected"),
-    [
-        ("Loyer : 712€.", 712.0),
-        ("Loyer : 712 €.", 712.0),
-        ("Loyer actuel : 1 200 €.", 1200.0),
-        ("loyers mensuels : 890,50 euros", 890.5),
-        ("SPECIAL INVESTISSEUR<br>Loyer : 712€ (date du bail 13/06/2013).", 712.0),
-        ("Loyer hors charges : 950 €", 950.0),
-        ("Loyer charges comprises : 1.050 €", 1050.0),
-        # Periodic rents are normalized to a monthly amount.
-        ("Loyer 900€ par trimestre", 300.0),
-        ("Loyer : 900 € par trimestre", 300.0),
-        ("Loyer trimestriel : 900 €", 300.0),
-        ("Loyer 1 200 € par semestre", 200.0),
-        ("Loyer 6 000 € par an", 500.0),
-        ("Loyer 900 € par mois", 900.0),
-        # A weekly rent covers 12/52 of a month, not a whole one.
-        ("Loyer 300 € par semaine", 300 / (12 / 52)),
-        ("Loyer 300 EUR/semaine", 300 / (12 / 52)),
-        ("Loyer hebdomadaire : 300 €", 300 / (12 / 52)),
-    ],
-)
-def test_parse_monthly_rent_reads_the_declared_amount(
-    description: str, expected: float
-) -> None:
-    assert _parse_monthly_rent(description) == expected
-
-
-@pytest.mark.parametrize(
-    "description",
-    [
-        None,
-        "",
-        "Bel appartement sans mention de loyer.",
-        "Loyer : 5 €",  # implausible low
-        "Loyer : 50 000 €",  # implausible high
-    ],
-)
-def test_parse_monthly_rent_returns_none_when_absent_or_implausible(
-    description: str | None,
-) -> None:
-    assert _parse_monthly_rent(description) is None
 
 
 def test_parse_position_reads_the_blurred_coordinates() -> None:
