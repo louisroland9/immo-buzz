@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from immo_buzz.config import DEFAULT_MAX_PAGES, load_settings
+from immo_buzz.config import (
+    DEFAULT_MAX_PAGES,
+    DEFAULT_SOURCES,
+    load_settings,
+    parse_source_names,
+)
 
 
 def test_env_file_is_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,3 +39,18 @@ def test_default_is_used_without_env_file(
     monkeypatch.delenv("IMMO_MAX_PAGES", raising=False)
 
     assert load_settings().max_pages == DEFAULT_MAX_PAGES
+
+
+def test_sources_default_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("IMMO_SOURCES", raising=False)
+    assert load_settings().sources == DEFAULT_SOURCES
+
+    monkeypatch.setenv("IMMO_SOURCES", " Bienici , pap,")
+    assert load_settings().sources == ("bienici", "pap")
+
+
+def test_parse_source_names_ignores_blanks() -> None:
+    assert parse_source_names(",, ") == ()

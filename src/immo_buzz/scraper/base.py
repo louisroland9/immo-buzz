@@ -42,11 +42,23 @@ class RawListing(BaseModel):
     published_at: datetime | None = None
 
 
+class SourceBlockedError(Exception):
+    """Raised by a source when the platform refuses the scraper (anti-bot).
+
+    The pipeline logs it and carries on with the other sources instead of
+    aborting the whole run.
+    """
+
+
 @runtime_checkable
 class ListingSource(Protocol):
     """Minimal interface a scraping backend must implement."""
 
     name: str
+
+    def close(self) -> None:  # pragma: no cover - protocol definition
+        """Release the network resources held by the source."""
+        ...
 
     def fetch(
         self, *, page: int, page_size: int
