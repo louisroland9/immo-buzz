@@ -1,6 +1,6 @@
 """Scraping layer: sources expose raw listings to the financial engine."""
 
-from immo_buzz.scraper.areas import SearchArea, resolve_zone_ids
+from immo_buzz.scraper.areas import SearchArea, resolve_search_area
 from immo_buzz.scraper.base import (
     ListingAvailabilityChecker,
     ListingSource,
@@ -17,5 +17,5 @@ __all__ = [
     "RawListing",
     "SearchArea",
     "haversine_km",
-    "resolve_zone_ids",
+    "resolve_search_area",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlmodel import Session
 
@@ -11,8 +12,16 @@ from immo_buzz.config import Settings
 from immo_buzz.db import count_listings, list_unsold_listings, make_engine
 from immo_buzz.db.models import PropertyType
 from immo_buzz.engine import evaluate
-from immo_buzz.pipeline import Pipeline, build_listing_create, collect_raw_listings
-from immo_buzz.scraper.base import RawListing
+from immo_buzz.pipeline import (
+    Pipeline,
+    PipelineResult,
+    build_listing_create,
+    collect_raw_listings,
+    format_result,
+)
+from immo_buzz.scraper.areas import SearchArea
+from immo_buzz.scraper.base import RawListing, SourceBlockedError
+from immo_buzz.scraper.geocoding import GeoPoint
 
 
 class StubSource:
@@ -20,9 +29,13 @@ class StubSource:
 
     name = "stub"
 
-    def __init__(self, pages: list[list[RawListing]]) -> None:
+    def __init__(self, pages: list[list[RawListing]], name: str = "stub") -> None:
         self._pages = pages
+        self.name = name
         self.calls = 0
+
+    def close(self) -> None:
+        return None
 
     def fetch(self, *, page: int, page_size: int) -> list[RawListing]:
         del page_size  # unused by the stub, kept for protocol compatibility
@@ -51,12 +64,31 @@ class AvailabilityStubSource(StubSource):
         self,
         pages: list[list[RawListing]],
         availability: dict[str, bool | None],
+        name: str = "stub",
     ) -> None:
-        super().__init__(pages)
+        super().__init__(pages, name)
         self._availability = availability
 
     def is_available(self, source_id: str) -> bool | None:
         return self._availability.get(source_id)
+
+
+class FailingSource(StubSource):
+    """Stub source whose collection fails with the given exception."""
+
+    def __init__(self, error: Exception, name: str = "broken") -> None:
+        super().__init__([], name)
+        self._error = error
+        self.availability_checks = 0
+
+    def iter_listings(self, *, max_pages: int, page_size: int) -> list[RawListing]:
+        del max_pages, page_size
+        raise self._error
+
+    def is_available(self, source_id: str) -> bool | None:
+        del source_id
+        self.availability_checks += 1
+        return False
 
 
 def raw_flat(source_id: str, price: float, surface: float) -> RawListing:
@@ -74,9 +106,11 @@ def raw_flat(source_id: str, price: float, surface: float) -> RawListing:
     )
 
 
-def raw_parking(source_id: str, price: float = 9_000.0) -> RawListing:
+def raw_parking(
+    source_id: str, price: float = 9_000.0, source: str = "stub"
+) -> RawListing:
     return RawListing(
-        source="stub",
+        source=source,
         source_id=source_id,
         title="Place de parking",
         property_type=PropertyType.PARKING,
@@ -106,7 +140,7 @@ def test_pipeline_keeps_only_high_yield_and_persists(tmp_path: Path) -> None:
             [raw_parking("cheap")],
         ]
     )
-    pipeline = Pipeline(source, settings)
+    pipeline = Pipeline([source], settings)
     result = pipeline.run()
 
     assert result.fetched == 2
@@ -127,10 +161,10 @@ def test_pipeline_marks_disappeared_listing_as_sold(tmp_path: Path) -> None:
         max_pages=1,
     )
     first_source = AvailabilityStubSource([[raw_parking("cheap")]], {})
-    assert Pipeline(first_source, settings).run().created == 1
+    assert Pipeline([first_source], settings).run().created == 1
 
     second_source = AvailabilityStubSource([], {"cheap": False})
-    result = Pipeline(second_source, settings).run()
+    result = Pipeline([second_source], settings).run()
 
     assert result.marked_sold == 1
     engine = make_engine(settings.database_url)
@@ -145,10 +179,10 @@ def test_pipeline_keeps_listing_when_availability_is_unknown(tmp_path: Path) -> 
         max_pages=1,
     )
     first_source = AvailabilityStubSource([[raw_parking("cheap")]], {})
-    assert Pipeline(first_source, settings).run().created == 1
+    assert Pipeline([first_source], settings).run().created == 1
 
     second_source = AvailabilityStubSource([], {"cheap": None})
-    result = Pipeline(second_source, settings).run()
+    result = Pipeline([second_source], settings).run()
 
     assert result.marked_sold == 0
     engine = make_engine(settings.database_url)
@@ -160,7 +194,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'dry.db'}"
     settings = Settings(database_url=database_url, min_yield_pct=8.0)
     source = StubSource(pages=[[raw_parking("cheap")]])
-    result = Pipeline(source, settings).run(dry_run=True)
+    result = Pipeline([source], settings).run(dry_run=True)
 
     assert result.kept == 1
     assert result.created == 0
@@ -182,8 +216,26 @@ def test_pipeline_deduplicates_across_pages(tmp_path: Path) -> None:
     collected = collect_raw_listings(source, max_pages=2, page_size=100)
     assert [listing.source_id for listing in collected] == ["a", "b"]
 
-    result = Pipeline(source, settings).run(dry_run=True)
+    result = Pipeline([source], settings).run(dry_run=True)
     assert result.fetched == 2
+
+
+def test_pipeline_drops_listings_outside_the_search_area(tmp_path: Path) -> None:
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'area.db'}")
+    inside = raw_parking("inside").model_copy(
+        update={"latitude": 50.632, "longitude": 3.06}
+    )
+    outside = raw_parking("outside").model_copy(
+        update={"latitude": 48.8566, "longitude": 2.3522}
+    )
+    unknown = raw_parking("unknown")
+    area = SearchArea(center=GeoPoint(50.6310, 3.0468), radius_km=5.0)
+
+    source = StubSource(pages=[[inside, outside, unknown]])
+    result = Pipeline([source], settings, area=area).run(dry_run=True)
+
+    assert result.fetched == 2
+    assert result.kept == 2
 
 
 def test_build_listing_create_projects_evaluation() -> None:
@@ -237,3 +289,74 @@ def test_build_listing_create_persists_coordinates() -> None:
     payload = build_listing_create(listing, evaluate(listing))
     assert payload.latitude == 50.632
     assert payload.longitude == 3.06
+
+
+def test_pipeline_merges_several_sources(tmp_path: Path) -> None:
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'multi.db'}")
+    first = StubSource(pages=[[raw_parking("1", source="alpha")]], name="alpha")
+    second = StubSource(
+        pages=[[raw_parking("1", source="beta"), raw_parking("2", source="beta")]],
+        name="beta",
+    )
+
+    result = Pipeline([first, second], settings).run()
+
+    assert result.fetched == 3
+    assert result.fetched_by_source == {"alpha": 1, "beta": 2}
+    assert result.created == 3
+    assert result.failed_sources == {}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [SourceBlockedError("datadome challenge"), httpx.ConnectError("unreachable")],
+)
+def test_pipeline_isolates_a_failing_source(tmp_path: Path, error: Exception) -> None:
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'isolated.db'}")
+    healthy = StubSource(pages=[[raw_parking("ok")]], name="healthy")
+    broken = FailingSource(error)
+
+    result = Pipeline([broken, healthy], settings).run()
+
+    assert result.fetched_by_source == {"healthy": 1}
+    assert set(result.failed_sources) == {"broken"}
+    assert result.created == 1
+    # The failing source is not asked about availability during this run.
+    assert broken.availability_checks == 0
+
+
+def test_pipeline_marks_sold_per_source(tmp_path: Path) -> None:
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'sold.db'}")
+    alpha = AvailabilityStubSource(
+        pages=[[raw_parking("same", source="alpha")]],
+        availability={"same": False},
+        name="alpha",
+    )
+    beta = AvailabilityStubSource(
+        pages=[[raw_parking("same", source="beta")]],
+        availability={"same": True},
+        name="beta",
+    )
+
+    result = Pipeline([alpha, beta], settings).run()
+
+    assert result.marked_sold == 1
+    engine = make_engine(settings.database_url)
+    with Session(engine) as session:
+        assert [item.source for item in list_unsold_listings(session)] == ["beta"]
+
+
+def test_pipeline_requires_a_source() -> None:
+    with pytest.raises(ValueError):
+        Pipeline([], Settings())
+
+
+def test_format_result_reports_each_source() -> None:
+    result = PipelineResult(
+        fetched_by_source={"bienici": 12}, failed_sources={"pap": "blocked"}
+    )
+
+    text = format_result(result, 8.0)
+
+    assert "Source bienici : 12 annonces" in text
+    assert "Source pap en echec : blocked" in text

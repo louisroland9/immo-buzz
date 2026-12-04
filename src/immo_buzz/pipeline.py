@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+import httpx
 from sqlmodel import Session
 
 from immo_buzz.config import Settings, load_settings
@@ -18,13 +20,13 @@ from immo_buzz.db import (
     upsert_listing,
 )
 from immo_buzz.engine import Evaluation, evaluate
-from immo_buzz.scraper.areas import SearchArea, resolve_zone_ids
+from immo_buzz.scraper.areas import SearchArea, resolve_search_area
 from immo_buzz.scraper.base import (
     ListingAvailabilityChecker,
     ListingSource,
     RawListing,
+    SourceBlockedError,
 )
-from immo_buzz.scraper.bienici import BieniciSource
 from immo_buzz.scraper.geocoding import GeoResolver
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,10 @@ class PipelineResult:
     rejected: int = 0
     marked_sold: int = 0
     created_listings: list[ListingRead] = field(default_factory=list)
+    # Listings kept per source, after the search area filter.
+    fetched_by_source: dict[str, int] = field(default_factory=dict)
+    # Sources that failed (network error, anti-bot), with the reason.
+    failed_sources: dict[str, str] = field(default_factory=dict)
 
 
 def collect_raw_listings(
@@ -61,25 +67,60 @@ class Pipeline:
 
     def __init__(
         self,
-        source: ListingSource,
+        sources: Sequence[ListingSource],
         settings: Settings | None = None,
+        *,
+        area: SearchArea | None = None,
     ) -> None:
-        self.source = source
+        if not sources:
+            raise ValueError("at least one source is required")
+        self.sources = list(sources)
         self.settings = settings or load_settings()
+        self.area = area
 
-    def _iter_raw_listings(self, max_pages: int) -> list[RawListing]:
-        return collect_raw_listings(self.source, max_pages, self.settings.page_size)
+    def _collect(self, source: ListingSource, max_pages: int) -> list[RawListing]:
+        listings = collect_raw_listings(source, max_pages, self.settings.page_size)
+        if self.area is None:
+            return listings
+        return [raw for raw in listings if self.area.contains_listing(raw)]
 
-    def _mark_sold_listings(self, session: Session) -> int:
-        """Mark known listings whose source URL no longer exists as sold."""
-        if not isinstance(self.source, ListingAvailabilityChecker):
-            return 0
+    def _iter_raw_listings(
+        self, max_pages: int, result: PipelineResult
+    ) -> list[RawListing]:
+        """Collect every source in turn, isolating the failing ones."""
+        collected: list[RawListing] = []
+        for source in self.sources:
+            try:
+                listings = self._collect(source, max_pages)
+            except (httpx.HTTPError, SourceBlockedError) as exc:
+                logger.warning("source %s failed: %s", source.name, exc)
+                result.failed_sources[source.name] = str(exc) or type(exc).__name__
+                continue
+            result.fetched_by_source[source.name] = len(listings)
+            logger.info("%s: fetched %s raw listings", source.name, len(listings))
+            collected.extend(listings)
+        return collected
 
+    def _mark_sold_listings(self, session: Session, result: PipelineResult) -> int:
+        """Mark known listings whose source URL no longer exists as sold.
+
+        Sources that failed during this run are skipped: their availability
+        checks would fail as well and only waste requests.
+        """
         marked = 0
-        for listing in list_unsold_listings(session, source=self.source.name):
-            if self.source.is_available(listing.source_id) is False:
-                marked += int(mark_listing_sold(session, listing))
-                logger.info("listing %s is no longer available", listing.source_id)
+        for source in self.sources:
+            if source.name in result.failed_sources:
+                continue
+            if not isinstance(source, ListingAvailabilityChecker):
+                continue
+            for listing in list_unsold_listings(session, source=source.name):
+                if source.is_available(listing.source_id) is False:
+                    marked += int(mark_listing_sold(session, listing))
+                    logger.info(
+                        "%s: listing %s is no longer available",
+                        source.name,
+                        listing.source_id,
+                    )
         return marked
 
     def run(
@@ -87,8 +128,9 @@ class Pipeline:
     ) -> PipelineResult:
         """Execute the whole workflow and return aggregated counters."""
         pages = max_pages if max_pages is not None else self.settings.max_pages
-        raw_listings = self._iter_raw_listings(pages)
-        result = PipelineResult(fetched=len(raw_listings))
+        result = PipelineResult()
+        raw_listings = self._iter_raw_listings(pages, result)
+        result.fetched = len(raw_listings)
         logger.info("fetched %s raw listings", result.fetched)
 
         high_potential: list[tuple[RawListing, Evaluation]] = []
@@ -132,7 +174,7 @@ class Pipeline:
                     # Snapshot the row while the session is still open, so the
                     # result can be rendered after the session is closed.
                     result.created_listings.append(ListingRead.model_validate(listing))
-            result.marked_sold = self._mark_sold_listings(session)
+            result.marked_sold = self._mark_sold_listings(session, result)
         return result
 
 
@@ -171,6 +213,14 @@ def build_listing_create(raw: RawListing, evaluation: Evaluation) -> ListingCrea
 def format_result(result: PipelineResult, min_yield_pct: float) -> str:
     """Render a short human readable summary."""
     lines = [
+        f"Source {name} : {count} annonces"
+        for name, count in result.fetched_by_source.items()
+    ]
+    lines += [
+        f"Source {name} en echec : {reason}"
+        for name, reason in result.failed_sources.items()
+    ]
+    lines += [
         f"Annonces analysees : {result.evaluated}",
         f"Rejetees (donnees inexploitables) : {result.rejected}",
         f"Retenues (rendement >= {min_yield_pct:.1f}%) : {result.kept}",
@@ -187,36 +237,16 @@ def format_result(result: PipelineResult, min_yield_pct: float) -> str:
     return "\n".join(lines)
 
 
-def build_bienici_source(
+def resolve_area(
     settings: Settings,
     city: str | None = None,
     radius_km: float | None = None,
-) -> BieniciSource:
-    """Create the Bien'ici source for a city and a search radius.
-
-    The city is geocoded through Bien'ici's suggest endpoint, the communes
-    inside the radius are resolved to their Bien'ici zone ids, and the source
-    filters out the listings sitting outside the radius.
-    """
+) -> SearchArea:
+    """Geocode the search city and list the communes inside the radius."""
     city_name = city or settings.city
     radius = radius_km if radius_km is not None else settings.radius_km
-
     resolver = GeoResolver(request_delay_s=settings.request_delay_s)
     try:
-        center = resolver.resolve_city(city_name)
-        area = SearchArea(center=center, radius_km=radius, label=city_name)
-        zone_ids = resolve_zone_ids(area, resolver)
+        return resolve_search_area(city_name, radius, resolver)
     finally:
         resolver.close()
-
-    logger.info(
-        "resolved %s (%s km) to %s Bien'ici zones",
-        city_name,
-        radius,
-        len(zone_ids),
-    )
-    return BieniciSource(
-        zone_ids,
-        request_delay_s=settings.request_delay_s,
-        area=area,
-    )

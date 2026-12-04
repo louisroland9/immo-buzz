@@ -1,7 +1,8 @@
-"""Search areas: a city center plus a radius, expanded to Bien'ici zones.
+"""Search areas: a city center plus a radius, expanded to its communes.
 
-The scraper paginates one zone at a time, so a geo search is turned into the
-list of Bien'ici ``zoneId`` values covering the communes inside the radius.
+The area is resolved once, independently from any listing platform. Each
+source then translates the communes (INSEE and postal codes) into its own
+location filters.
 """
 
 from __future__ import annotations
@@ -9,7 +10,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from immo_buzz.scraper.base import RawListing
 from immo_buzz.scraper.geocoding import (
+    Commune,
     GeoPoint,
     GeoResolver,
     haversine_km,
@@ -24,11 +27,12 @@ MAX_COMMUNES = 200
 
 @dataclass(frozen=True)
 class SearchArea:
-    """A geographic search: a center point and a radius in kilometers."""
+    """A geographic search: a center point, a radius and its communes."""
 
     center: GeoPoint
     radius_km: float
     label: str = ""
+    communes: tuple[Commune, ...] = ()
 
     def __post_init__(self) -> None:
         if self.radius_km <= 0:
@@ -38,61 +42,40 @@ class SearchArea:
         """Return ``True`` when ``point`` lies within the radius."""
         return haversine_km(self.center, point) <= self.radius_km
 
+    def contains_listing(self, listing: RawListing) -> bool:
+        """Keep a listing only when it falls inside the search radius.
 
-def resolve_zone_ids(area: SearchArea, resolver: GeoResolver) -> list[str]:
-    """Return the Bien'ici zone ids covering the communes inside ``area``.
+        A commune covers an area wider than the radius, so the distance is
+        checked on the listing coordinates when the source exposes them.
+        Listings without coordinates are kept, as their location is unknown.
+        """
+        if listing.latitude is None or listing.longitude is None:
+            return True
+        return self.contains(
+            GeoPoint(latitude=listing.latitude, longitude=listing.longitude)
+        )
 
-    The communes in the radius are listed through ``geo.api.gouv.fr`` and each
-    one is mapped to its Bien'ici ``zoneId`` with the suggest endpoint. The
-    result is deduplicated and raises :class:`ValueError` when nothing is found.
+
+def resolve_search_area(
+    city: str, radius_km: float, resolver: GeoResolver
+) -> SearchArea:
+    """Geocode ``city`` and list the communes within ``radius_km`` of it.
+
+    Raises :class:`ValueError` when the city is unknown or no commune falls
+    inside the radius.
     """
-    communes = resolver.communes_in_radius(area.center, area.radius_km)
+    center = resolver.resolve_city(city)
+    communes = resolver.communes_in_radius(center, radius_km)
     if len(communes) > MAX_COMMUNES:
         logger.warning(
             "area %s covers %s communes, capped at %s",
-            area.label or "unnamed",
+            city,
             len(communes),
             MAX_COMMUNES,
         )
         communes = communes[:MAX_COMMUNES]
-
     if not communes:
         raise ValueError("no commune found in the search radius")
-
-    zone_ids: list[str] = []
-    seen: set[str] = set()
-    for commune in communes:
-        zone_id = _resolve_zone_id(commune.name, commune.insee_code, resolver)
-        if zone_id and zone_id not in seen:
-            seen.add(zone_id)
-            zone_ids.append(zone_id)
-
-    if not zone_ids:
-        raise ValueError("no Bien'ici zone resolved for the search radius")
-    return zone_ids
-
-
-def _resolve_zone_id(name: str, insee_code: str, resolver: GeoResolver) -> str | None:
-    """Resolve a commune to a Bien'ici zone id, matched on the INSEE code.
-
-    The suggest endpoint returns homonyms from other departments, so the INSEE
-    code is the reliable discriminator. Falls back to the first ``city`` entry
-    when no INSEE code matches (older delegated cities have no code).
-    """
-    suggestions = resolver.suggest(name)
-
-    fallback: str | None = None
-    for suggestion in suggestions:
-        if str(suggestion.get("type")) != "city":
-            continue
-        zone_ids = suggestion.get("zoneIds") or []
-        if not zone_ids:
-            continue
-        if str(suggestion.get("insee_code")) == insee_code:
-            return str(zone_ids[0])
-        if fallback is None:
-            fallback = str(zone_ids[0])
-
-    if fallback is None:
-        logger.info("no Bien'ici zone found for %s (%s)", name, insee_code)
-    return fallback
+    return SearchArea(
+        center=center, radius_km=radius_km, label=city, communes=tuple(communes)
+    )

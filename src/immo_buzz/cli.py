@@ -6,15 +6,16 @@ import argparse
 import logging
 from dataclasses import replace
 
-from immo_buzz.config import Settings, load_settings
-from immo_buzz.pipeline import Pipeline, build_bienici_source, format_result
+from immo_buzz.config import Settings, load_settings, parse_source_names
+from immo_buzz.pipeline import Pipeline, PipelineResult, format_result, resolve_area
+from immo_buzz.scraper.registry import SOURCES, build_sources, validate_source_names
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="immo-buzz",
         description=(
-            "Scrape the Lille metropolitan area, keep the listings whose "
+            "Scrape listing platforms around a city, keep the listings whose "
             "estimated gross yield reaches the threshold and store them."
         ),
     )
@@ -46,6 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="ads requested per page, capped at 100 (default: 100)",
+    )
+    parser.add_argument(
+        "--sources",
+        default=None,
+        help=(
+            "comma separated platforms to scrape, among: "
+            f"{', '.join(sorted(SOURCES))} (default: IMMO_SOURCES or bienici)"
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -80,33 +89,47 @@ def main(argv: list[str] | None = None) -> int:
         settings = replace(settings, city=args.city)
     if args.radius is not None:
         settings = replace(settings, radius_km=args.radius)
+    if args.sources is not None:
+        settings = replace(settings, sources=parse_source_names(args.sources))
 
-    source = build_bienici_source(settings)
-    pipeline = Pipeline(source, settings)
     try:
-        result = pipeline.run(max_pages=settings.max_pages, dry_run=args.dry_run)
-    finally:
-        source.close()
+        validate_source_names(settings.sources)
+    except ValueError as exc:
+        build_parser().error(str(exc))
+
+    return run(settings, dry_run=args.dry_run)
+
+
+def run(settings: Settings, *, dry_run: bool = False) -> int:
+    """Resolve the area, build the sources and run the pipeline once.
+
+    Returns ``1`` when no source could be scraped, ``0`` otherwise.
+    """
+    names = validate_source_names(settings.sources)
+    area = resolve_area(settings)
+    sources, setup_failures = build_sources(names, settings, area)
+    if not sources:
+        result = PipelineResult(failed_sources=setup_failures)
+    else:
+        try:
+            result = Pipeline(sources, settings, area=area).run(
+                max_pages=settings.max_pages, dry_run=dry_run
+            )
+        finally:
+            for source in sources:
+                source.close()
+        result.failed_sources = {**setup_failures, **result.failed_sources}
 
     print(format_result(result, settings.min_yield_pct))
-    if args.dry_run:
+    if dry_run:
         print("Mode dry-run : aucune ecriture en base.")
-    return 0
+    return 0 if result.fetched_by_source else 1
 
 
 def main_with_settings(settings: Settings, argv: list[str] | None = None) -> int:
     """Run the pipeline with pre-built settings."""
     args = build_parser().parse_args(argv)
-    source = build_bienici_source(settings)
-    pipeline = Pipeline(source, settings)
-    try:
-        result = pipeline.run(max_pages=settings.max_pages, dry_run=args.dry_run)
-    finally:
-        source.close()
-    print(format_result(result, settings.min_yield_pct))
-    if args.dry_run:
-        print("Mode dry-run : aucune ecriture en base.")
-    return 0
+    return run(settings, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":  # pragma: no cover

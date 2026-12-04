@@ -58,6 +58,10 @@ DEFAULT_PAGE_SIZE = 100
 DEFAULT_CITY = "Lille"
 DEFAULT_RADIUS_KM = 10.0
 
+# Listing platforms scraped by default, as a comma separated list of the names
+# registered in ``scraper/registry.py``.
+DEFAULT_SOURCES = ("bienici",)
+
 _ENV_PREFIX = "IMMO_"
 
 
@@ -79,10 +83,16 @@ class Settings:
     page_size: int = DEFAULT_PAGE_SIZE
     city: str = DEFAULT_CITY
     radius_km: float = DEFAULT_RADIUS_KM
+    sources: tuple[str, ...] = DEFAULT_SOURCES
 
 
 def _env(name: str, default: str) -> str:
     return os.getenv(f"{_ENV_PREFIX}{name}", default)
+
+
+def parse_source_names(value: str) -> tuple[str, ...]:
+    """Split a ``bienici, pap`` style list into lower-case source names."""
+    return tuple(name.strip().lower() for name in value.split(",") if name.strip())
 
 
 def load_settings() -> Settings:
@@ -116,6 +126,7 @@ def load_settings() -> Settings:
         "page_size": int(_env("PAGE_SIZE", str(DEFAULT_PAGE_SIZE))),
         "city": _env("CITY", DEFAULT_CITY),
         "radius_km": float(_env("RADIUS_KM", str(DEFAULT_RADIUS_KM))),
+        "sources": parse_source_names(_env("SOURCES", ",".join(DEFAULT_SOURCES))),
     }
     known = {f.name for f in fields(Settings)}
     return Settings(**{key: value for key, value in values.items() if key in known})

@@ -30,7 +30,13 @@ uv run immo-buzz --city Lille --radius 15 --min-yield 7
 
 # Une page par commune, recherche autour de Lyon
 uv run immo-buzz --city Lyon --radius 20 --max-pages 1
+
+# Choisir les plateformes scrapées (registre : scraper/registry.py)
+uv run immo-buzz --sources bienici --dry-run
 ```
+
+Une plateforme en échec (réseau, anti-bot) est signalée dans le résumé sans
+interrompre les autres ; la commande renvoie `1` si aucune n'a pu être scrapée.
 
 La pagination s'applique **commune par commune** : `--max-pages` est le nombre
 de pages parcourues *par zone de recherche* (une commune = une zone), et non un
@@ -116,6 +122,7 @@ Variables d'environnement (préfixe `IMMO_`) :
 | `IMMO_PAGE_SIZE` | `100` | annonces par page (max 100) |
 | `IMMO_CITY` | `Lille` | ville centre de la recherche |
 | `IMMO_RADIUS_KM` | `10.0` | rayon de recherche (km) |
+| `IMMO_SOURCES` | `bienici` | plateformes scrapées, séparées par des virgules |
 
 ## Développement
 
