@@ -11,15 +11,17 @@ immo-buzz/
 │   ├── __init__.py              # main() -> cli.main
 │   ├── __main__.py              # python -m immo_buzz
 │   ├── config.py                # Settings (frozen dataclass) + load_settings()
-│   ├── cli.py                    # build_parser(), main(), main_with_settings()
-│   ├── pipeline.py               # Pipeline, PipelineResult, build_bienici_source,
-│   │                             #   build_listing_create, format_result
+│   ├── cli.py                    # build_parser(), main(), run(), main_with_settings()
+│   ├── pipeline.py               # Pipeline (multi-source), PipelineResult,
+│   │                             #   resolve_area, build_listing_create, format_result
 │   ├── scraper/
 │   │   ├── base.py               # RawListing (Pydantic), protocoles ListingSource
-│   │   │                         #   et ListingAvailabilityChecker
-│   │   ├── bienici.py            # BieniciSource (fetch/iter_listings/is_available)
-│   │   ├── geocoding.py          # GeoResolver (suggest + résolution commune)
-│   │   └── areas.py              # SearchArea, resolve_zone_ids
+│   │   │                         #   et ListingAvailabilityChecker, SourceBlockedError
+│   │   ├── registry.py           # SOURCES {nom: fabrique}, build_sources
+│   │   ├── text_parsing.py       # lecture texte libre partagée (loyer, taxe, montants)
+│   │   ├── bienici.py            # BieniciSource (+ from_area, resolve_zone_ids, suggest)
+│   │   ├── geocoding.py          # GeoResolver (geo.api.gouv.fr : ville + communes)
+│   │   └── areas.py              # SearchArea (centre, rayon, communes), resolve_search_area
 │   ├── engine/
 │   │   ├── grids.py              # grilles loyers/copro/taxe/works, Condition
 │   │   ├── condition.py          # detect_condition (mots-clés + DPE)
@@ -47,7 +49,8 @@ db/     ──> config.py uniquement (URL par défaut)
 
 - **`db/`** est la couche socle : elle ne dépend ni du scraper ni du moteur, ce qui permet à `backend/` et `frontend/` de la réutiliser sans dupliquer la config engine.
 - **`engine/`** est pur : aucune I/O, aucun réseau, aucune écriture en base ⇒ tests déterministes.
-- **`scraper/`** est branché par contrat (duck typing via `Protocol` `runtime_checkable`) : le pipeline teste `isinstance(source, ListingAvailabilityChecker)` pour savoir si le marquage « vendu » est possible. Ajouter une source ne modifie pas `pipeline.py`.
+- **`scraper/`** est branché par contrat (duck typing via `Protocol` `runtime_checkable`) : le pipeline teste `isinstance(source, ListingAvailabilityChecker)` pour savoir si le marquage « vendu » est possible. Ajouter une source = une classe qui implémente les protocoles + une entrée dans `scraper/registry.py:SOURCES` ; ni `pipeline.py` ni `cli.py` ne changent.
+- **Zone de recherche indépendante de la plateforme** : `resolve_search_area` (geo.api.gouv.fr) produit un `SearchArea` avec ses communes (INSEE + codes postaux) ; chaque source les traduit dans ses propres filtres (Bien'ici : `zoneId` via `suggest.json`). Le filtre de rayon (`SearchArea.contains_listing`) est appliqué par le pipeline à toutes les sources.
 - **`pipeline.py`** ne contient que l'orchestration : comptage, filtrage, `upsert`, et la projection `RawListing + Evaluation → ListingCreate`.
 
 ## Patterns clés
@@ -63,11 +66,14 @@ db/     ──> config.py uniquement (URL par défaut)
 class ListingSource(Protocol):
     name: str
 
+    def close(self) -> None: ...
     def fetch(self, *, page: int, page_size: int) -> list[RawListing]: ...
     def iter_listings(self, *, max_pages: int, page_size: int) -> list[RawListing]: ...
 ```
 
-`RawListing` (Pydantic, `model_config = ConfigDict(extra="ignore")`) est la frontière entre le monde extérieur et le domaine : normalisé, il porte déjà les signaux texte extraits (loyer déclaré, taxe foncière, DPE, coordonnées).
+`RawListing` (Pydantic, `model_config = ConfigDict(extra="ignore")`) est la frontière entre le monde extérieur et le domaine : normalisé, il porte déjà les signaux texte extraits (loyer déclaré, taxe foncière, DPE, coordonnées). Les extracteurs texte vivent dans `scraper/text_parsing.py` pour que toutes les sources appliquent les mêmes règles.
+
+`Pipeline(sources: Sequence[ListingSource], settings, area=...)` collecte chaque source tour à tour ; une source qui lève `httpx.HTTPError` ou `SourceBlockedError` (anti-bot) est consignée dans `PipelineResult.failed_sources` et n'empêche pas les autres de tourner. La sélection se fait par `--sources` / `IMMO_SOURCES` (défaut `bienici`).
 
 ### 3. Moteur financier pur
 

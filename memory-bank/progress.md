@@ -2,6 +2,29 @@
 
 Format d'entrée : `## AAAA-MM-JJ — <résumé>` (fichiers touchés, décisions, points ouverts).
 
+## 2026-12-04 — Phase 0 multi-source : cœur indépendant de Bien'ici
+
+- Stratégie validée : phase 0 (refactor), phase 1 PAP, phase 2 regroupement
+  des doublons inter-sources (table `property`), phase 3 Leboncoin (DataDome,
+  `curl_cffi` puis Playwright en repli). Une branche/PR par phase.
+- Branche `refactor/multi-source-core`, 3 commits :
+  - `scraper/text_parsing.py` : extracteurs loyer/taxe/montants rendus publics
+    (`parse_monthly_rent`, `parse_property_tax`, `parse_amount`, `as_*`) ;
+    tests déplacés dans `tests/test_text_parsing.py`.
+  - Géocodage de la ville via `geo.api.gouv.fr` (`nom` + `boost=population`,
+    correspondance exacte insensible aux accents) ; `Commune.postal_codes` ;
+    `SearchArea.communes` + `resolve_search_area` ; `resolve_zone_ids` et
+    `suggest` déplacés dans `bienici.py` (`BieniciSource.from_area`) ; filtre
+    de rayon déplacé dans le pipeline.
+  - `scraper/registry.py` (`SOURCES`, `build_sources`, `validate_source_names`),
+    `Pipeline` multi-source avec isolation des pannes, `SourceBlockedError`,
+    `Settings.sources` / `IMMO_SOURCES` / `--sources`, résumé par source,
+    code retour `1` si aucune source n'a pu être scrapée.
+- Effet de bord assumé : une page Bien'ici entièrement hors rayon n'arrête
+  plus la pagination de la zone (le filtre est appliqué après collecte).
+- Vérifications : 193 tests, ruff vert ; dry-run réel `--city Lille --radius 3
+  --max-pages 1` = 73 annonces, identique à avant le refactor.
+
 ## 2026-11-16 — Réintégration du fix de normalisation des loyers
 
 - Constat : `fix/quarterly-rent-normalization` (`5709fb3`, base `c96630d`) n'a
